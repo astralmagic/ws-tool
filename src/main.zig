@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @cImport({
+const c_sys = @cImport({
     @cInclude("sys/socket.h");
     @cInclude("sys/time.h");
 });
@@ -114,16 +114,16 @@ fn tryAcquireConnectionSlot(counter: *std.atomic.Value(u32), limit: u32) bool {
 
 fn setStreamTimeouts(stream: net.Stream, recv_ms: u32, send_ms: u32) bool {
     if (builtin.os.tag == .windows) return true;
-    const rtv: c.struct_timeval = .{
+    const rtv: c_sys.struct_timeval = .{
         .tv_sec = @intCast(recv_ms / 1000),
         .tv_usec = @intCast((recv_ms % 1000) * 1000),
     };
-    const stv: c.struct_timeval = .{
+    const stv: c_sys.struct_timeval = .{
         .tv_sec = @intCast(send_ms / 1000),
         .tv_usec = @intCast((send_ms % 1000) * 1000),
     };
-    const r_ok = c.setsockopt(stream.handle, c.SOL_SOCKET, c.SO_RCVTIMEO, &rtv, @sizeOf(c.struct_timeval)) == 0;
-    const s_ok = c.setsockopt(stream.handle, c.SOL_SOCKET, c.SO_SNDTIMEO, &stv, @sizeOf(c.struct_timeval)) == 0;
+    const r_ok = c_sys.setsockopt(stream.handle, c_sys.SOL_SOCKET, c_sys.SO_RCVTIMEO, &rtv, @sizeOf(c_sys.struct_timeval)) == 0;
+    const s_ok = c_sys.setsockopt(stream.handle, c_sys.SOL_SOCKET, c_sys.SO_SNDTIMEO, &stv, @sizeOf(c_sys.struct_timeval)) == 0;
     return r_ok and s_ok;
 }
 
