@@ -5,11 +5,14 @@ const http = std.http;
 const net = std.net;
 const process = std.process;
 
-const version_text = "0.1.2";
+const version_text = "0.1.3";
 
 const default_port: u16 = 8080;
 const max_header_value_len: usize = 4096;
 const max_line_len: usize = 16384;
+const max_concurrent_connections: u32 = 32;
+const handshake_timeout_ms: u32 = 10_000;
+const write_timeout_ms: u32 = 30_000;
 
 const Config = struct {
     allocator: Allocator,
@@ -93,6 +96,32 @@ const WaitThreadArgs = struct {
 var shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+fn tryAcquireConnectionSlot(counter: *std.atomic.Value(u32), limit: u32) bool {
+    var current = counter.load(.acquire);
+    while (current < limit) {
+        if (counter.cmpxchgWeak(current, current + 1, .acq_rel, .acquire)) |updated| {
+            current = updated;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn setStreamTimeouts(stream: net.Stream, recv_ms: u32, send_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    const rtv: std.posix.timeval = .{
+        .sec = @intCast(recv_ms / 1000),
+        .usec = @intCast((recv_ms % 1000) * 1000),
+    };
+    const stv: std.posix.timeval = .{
+        .sec = @intCast(send_ms / 1000),
+        .usec = @intCast((send_ms % 1000) * 1000),
+    };
+    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rtv)) catch {};
+    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&stv)) catch {};
+}
+
 fn handleShutdownSignal(_: i32) callconv(.c) void {
     shutdown_requested.store(true, .release);
 }
@@ -127,10 +156,19 @@ pub fn main() !void {
             if (shutdown_requested.load(.acquire)) break;
             continue;
         };
-        const thread = try std.Thread.spawn(.{}, connectionThreadMain, .{ConnectionThreadArgs{
+        if (!tryAcquireConnectionSlot(&active_connections, max_concurrent_connections)) {
+            connection.stream.close();
+            continue;
+        }
+        const thread = std.Thread.spawn(.{}, connectionThreadMain, .{ConnectionThreadArgs{
             .config = config,
             .connection = connection,
-        }});
+        }}) catch |err| {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            connection.stream.close();
+            std.log.err("spawn failed: {s}", .{@errorName(err)});
+            continue;
+        };
         thread.detach();
     }
 
@@ -255,9 +293,10 @@ fn printHelp() void {
 }
 
 fn connectionThreadMain(args: ConnectionThreadArgs) void {
-    _ = active_connections.fetchAdd(1, .acq_rel);
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer args.connection.stream.close();
+
+    setStreamTimeouts(args.connection.stream, handshake_timeout_ms, handshake_timeout_ms);
 
     var send_buffer: [4096]u8 = undefined;
     var recv_buffer: [4096]u8 = undefined;
@@ -280,6 +319,7 @@ fn connectionThreadMain(args: ConnectionThreadArgs) void {
             }
             var ws = request.respondWebSocket(.{ .key = key }) catch return;
             ws.flush() catch return;
+            setStreamTimeouts(args.connection.stream, 0, write_timeout_ms);
             serveWebSocket(args.config, &ws, args.connection, &request) catch {};
         },
         else => {
@@ -577,4 +617,12 @@ fn formatRemoteAddr(arena: Allocator, address: net.Address) ![]const u8 {
         },
         else => arena.dupe(u8, "unknown"),
     };
+}
+
+test "tryAcquireConnectionSlot enforces max concurrency cap" {
+    var counter = std.atomic.Value(u32).init(0);
+    try std.testing.expect(tryAcquireConnectionSlot(&counter, 2));
+    try std.testing.expect(tryAcquireConnectionSlot(&counter, 2));
+    try std.testing.expect(!tryAcquireConnectionSlot(&counter, 2));
+    try std.testing.expectEqual(@as(u32, 2), counter.load(.acquire));
 }
