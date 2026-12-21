@@ -1,4 +1,8 @@
 const std = @import("std");
+const c = @cImport({
+    @cInclude("sys/socket.h");
+    @cInclude("sys/time.h");
+});
 
 const Allocator = std.mem.Allocator;
 const http = std.http;
@@ -108,18 +112,19 @@ fn tryAcquireConnectionSlot(counter: *std.atomic.Value(u32), limit: u32) bool {
     return false;
 }
 
-fn setStreamTimeouts(stream: net.Stream, recv_ms: u32, send_ms: u32) void {
-    if (builtin.os.tag == .windows) return;
-    const rtv: std.posix.timeval = .{
-        .sec = @intCast(recv_ms / 1000),
-        .usec = @intCast((recv_ms % 1000) * 1000),
+fn setStreamTimeouts(stream: net.Stream, recv_ms: u32, send_ms: u32) bool {
+    if (builtin.os.tag == .windows) return true;
+    const rtv: c.struct_timeval = .{
+        .tv_sec = @intCast(recv_ms / 1000),
+        .tv_usec = @intCast((recv_ms % 1000) * 1000),
     };
-    const stv: std.posix.timeval = .{
-        .sec = @intCast(send_ms / 1000),
-        .usec = @intCast((send_ms % 1000) * 1000),
+    const stv: c.struct_timeval = .{
+        .tv_sec = @intCast(send_ms / 1000),
+        .tv_usec = @intCast((send_ms % 1000) * 1000),
     };
-    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rtv)) catch {};
-    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&stv)) catch {};
+    const r_ok = c.setsockopt(stream.handle, c.SOL_SOCKET, c.SO_RCVTIMEO, &rtv, @sizeOf(c.struct_timeval)) == 0;
+    const s_ok = c.setsockopt(stream.handle, c.SOL_SOCKET, c.SO_SNDTIMEO, &stv, @sizeOf(c.struct_timeval)) == 0;
+    return r_ok and s_ok;
 }
 
 fn handleShutdownSignal(_: i32) callconv(.c) void {
@@ -294,9 +299,10 @@ fn printHelp() void {
 
 fn connectionThreadMain(args: ConnectionThreadArgs) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
-    defer args.connection.stream.close();
+    var stream_owned = true;
+    defer if (stream_owned) args.connection.stream.close();
 
-    setStreamTimeouts(args.connection.stream, handshake_timeout_ms, handshake_timeout_ms);
+    _ = setStreamTimeouts(args.connection.stream, handshake_timeout_ms, handshake_timeout_ms);
 
     var send_buffer: [4096]u8 = undefined;
     var recv_buffer: [4096]u8 = undefined;
@@ -319,8 +325,8 @@ fn connectionThreadMain(args: ConnectionThreadArgs) void {
             }
             var ws = request.respondWebSocket(.{ .key = key }) catch return;
             ws.flush() catch return;
-            setStreamTimeouts(args.connection.stream, 0, write_timeout_ms);
-            serveWebSocket(args.config, &ws, args.connection, &request) catch {};
+            if (!setStreamTimeouts(args.connection.stream, 0, write_timeout_ms)) return;
+            serveWebSocket(args.config, &ws, args.connection, &request, &stream_owned) catch {};
         },
         else => {
             request.respond("ws-tool websocketd replacement\n", .{
@@ -333,7 +339,7 @@ fn connectionThreadMain(args: ConnectionThreadArgs) void {
     }
 }
 
-fn serveWebSocket(config: *const Config, ws: *http.Server.WebSocket, connection: net.Server.Connection, request: *http.Server.Request) !void {
+fn serveWebSocket(config: *const Config, ws: *http.Server.WebSocket, connection: net.Server.Connection, request: *http.Server.Request, stream_owned: *bool) !void {
     var arena_state = std.heap.ArenaAllocator.init(config.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -352,6 +358,8 @@ fn serveWebSocket(config: *const Config, ws: *http.Server.WebSocket, connection:
         .stream = connection.stream,
         .child = child,
     };
+    stream_owned.* = false;
+    defer shared.closeStream();
 
     var stdout_file = shared.child.stdout.?;
     var stderr_file = shared.child.stderr.?;
